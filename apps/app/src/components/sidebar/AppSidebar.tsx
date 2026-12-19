@@ -11,12 +11,16 @@ import { cn } from "@bb/shared-ui/lib/utils";
 import { THREAD_JUMP_APP_COMMAND_IDS } from "@bb/domain";
 import { useNavigate } from "react-router-dom";
 import { useQueryClient } from "@tanstack/react-query";
+import { Button } from "@bb/shared-ui/button";
+import { SIDEBAR_RAIL_BUTTON_CLASS } from "@bb/shared-ui/sidebar-row-classes";
+import { Icon } from "@bb/shared-ui/icon";
 import { OverflowFade } from "@bb/shared-ui/overflow-fade";
 import {
   Sidebar,
   SidebarCollapsibleBody,
   SidebarFooter,
   SidebarMenu,
+  SidebarMenuButton,
   useCloseMobileSidebar,
   useSidebar,
   useIsSidebarFramed,
@@ -45,6 +49,7 @@ import {
 } from "./sidebarThreadShortcuts";
 import {
   useAppCommandHandler,
+  useAppCommandRunner,
   useAppCommandShortcut,
   useAppCommandShortcuts,
   useIsAppCommandModifierHeld,
@@ -116,6 +121,7 @@ export function AppSidebar({
   const queryClient = useQueryClient();
   const openNewThread = useOpenNewThread();
   const closeOnMobile = useCloseMobileSidebar();
+  const commandRunner = useAppCommandRunner();
   const { isCompactViewport, open, openMobile } = useSidebar();
   const isThreadListVisible =
     !isBodyHidden && (isCompactViewport ? openMobile : open);
@@ -243,6 +249,11 @@ export function AppSidebar({
     if (isAppCommandModifierHeld) showThreadShortcuts();
   }, [isAppCommandModifierHeld, showThreadShortcuts]);
 
+  function openPalette() {
+    closeOnMobile();
+    commandRunner.dispatch("palette.open", null);
+  }
+
   const navigationRegion = (className: string) => (
     <SidebarNavigationRegion
       placement={placement}
@@ -267,6 +278,19 @@ export function AppSidebar({
           )}
         >
           <SidebarNavigationProviderMount resolved={navigation} />
+          <Button
+            type="button"
+            variant="ghost"
+            size="icon"
+            aria-label="Command palette"
+            className={cn(
+              SIDEBAR_RAIL_BUTTON_CLASS,
+              "mt-auto shrink-0 self-center",
+            )}
+            onClick={openPalette}
+          >
+            <Icon name="Keyboard" aria-hidden />
+          </Button>
         </div>
       ) : (
         <SidebarNavigationProviderMount resolved={navigation} />
@@ -356,6 +380,18 @@ export function AppSidebar({
         }
       />
       {placement === "list" ? navigationRegion("shrink-0") : null}
+      {isCompactViewport && placement === "list" && (
+        <div className="shrink-0 px-2">
+          <SidebarMenuButton
+            type="button"
+            className="h-11"
+            onClick={openPalette}
+          >
+            <Icon name="Keyboard" aria-hidden />
+            <span>Command palette</span>
+          </SidebarMenuButton>
+        </div>
+      )}
       <ThreadActionSurfaceVisibility visible={isThreadListVisible}>
         <SidebarThreadListContent
           replacement={threadListReplacement}
