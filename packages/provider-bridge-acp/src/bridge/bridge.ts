@@ -193,7 +193,7 @@ import {
   type AgentModelCatalog,
 } from "./model-catalog.js";
 import { bridgeProxyTools, planBridgeToolListing } from "./deferred-tools.js";
-import { forkOmpJournal } from "./omp-checkpoint.js";
+import { copyOmpJournalForMove, forkOmpJournal } from "./omp-checkpoint.js";
 import {
   ACP_BRIDGE_MCP_SERVER_NAME,
   buildAcpMcpServerConfig,
@@ -252,6 +252,7 @@ interface AcpThreadSession {
   capabilities: AcpAgentCapabilities | undefined;
   supportsImageInput: boolean;
   supportsLoadSession: boolean;
+  createdFreshSession: boolean;
   policy: AcpSessionPolicy;
   pendingInstructions: string | undefined;
   activePromptKind: "turn" | "compaction" | "agent" | null;
@@ -2794,6 +2795,7 @@ async function startAgentSession(
     capabilities: undefined,
     supportsImageInput: false,
     supportsLoadSession: false,
+    createdFreshSession: false,
     policy: {
       permissionMode: params.permissionMode,
       workspaceWriteRoots: params.workspaceWriteRoots,
@@ -2830,7 +2832,7 @@ async function startAgentSession(
     awaitingFirstPrompt: true,
   };
   sessionsByBbThreadId.set(bbThreadId, session);
-  let removeFailedFork: (() => Promise<void>) | undefined;
+  let removeFailedJournal: (() => Promise<void>) | undefined;
 
   try {
     const capabilities = await requestAcpInitialize(connection, {
@@ -2870,7 +2872,6 @@ async function startAgentSession(
     let sessionId: string | undefined;
     let loadedConfigOptions: readonly AcpConfigOption[] | undefined;
     let loadedModels: AcpSessionModels | undefined;
-    let createdFreshSession = false;
     let forkHandoffProviderThreadId: string | undefined;
     if (request.kind === "fork" && request.checkpoint !== undefined) {
       if (!session.supportsLoadSession)
@@ -2881,7 +2882,7 @@ async function startAgentSession(
         sessionId: request.sourceProviderThreadId,
         checkpoint: request.checkpoint,
       });
-      removeFailedFork = journal.remove;
+      removeFailedJournal = journal.remove;
       forkHandoffProviderThreadId = journal.id;
     } else if (request.kind === "fork") {
       const source = getSessionByProviderThreadId(
@@ -2943,22 +2944,50 @@ async function startAgentSession(
       const restoreMethod = capabilities.session.resume
         ? "session/resume"
         : "session/load";
+      const restore = async (id: string) => {
+        session.loadingSessionId = id;
+        session.pendingLoadUsageUpdate = undefined;
+        session.model.beginReplay();
+        try {
+          const configState = await connection.request({
+            method: restoreMethod,
+            params: {
+              sessionId: id,
+              cwd: params.cwd,
+              mcpServers,
+              ...additionalSessionDirectories(params, capabilities),
+            },
+            resultSchema: z.union([acpConfigStateResultSchema, z.null()]),
+            timeoutMs: ACP_SESSION_SETUP_TIMEOUT_MS,
+          });
+          return { id, configState };
+        } finally {
+          session.model.endReplay();
+        }
+      };
       session.loading = true;
-      session.loadingSessionId = resumeProviderThreadId;
-      session.pendingLoadUsageUpdate = undefined;
-      session.model.beginReplay();
       try {
-        const configState = await connection.request({
-          method: restoreMethod,
-          params: {
-            sessionId: resumeProviderThreadId,
-            cwd: params.cwd,
-            mcpServers,
-            ...additionalSessionDirectories(params, capabilities),
+        const { id, configState } = await restore(resumeProviderThreadId).catch(
+          async (error: unknown) => {
+            if (
+              request.kind !== "resume" ||
+              params.dialectId !== "omp" ||
+              !(error instanceof AcpAgentResponseError) ||
+              error.code !== -32603 ||
+              error.message !==
+                `Internal error: ACP session load was cancelled: ${resumeProviderThreadId}`
+            )
+              throw error;
+            const journal = await copyOmpJournalForMove({
+              env: childEnv,
+              cwd: params.cwd,
+              sessionId: resumeProviderThreadId,
+            });
+            if (!journal) throw error;
+            removeFailedJournal = journal.remove;
+            return restore(journal.id);
           },
-          resultSchema: z.union([acpConfigStateResultSchema, z.null()]),
-          timeoutMs: ACP_SESSION_SETUP_TIMEOUT_MS,
-        });
+        );
         if (configState?.configOptions !== undefined) {
           loadedConfigOptions = configState.configOptions;
         }
@@ -2966,7 +2995,7 @@ async function startAgentSession(
           loadedModels = configState.models;
         }
         rememberGrokContextWindow(session, configState?.models);
-        sessionId = resumeProviderThreadId;
+        sessionId = id;
       } catch (error) {
         if (
           isAcpAuthRequiredResponse(error) ||
@@ -2979,8 +3008,6 @@ async function startAgentSession(
         session.loading = false;
         session.loadingSessionId = undefined;
         session.pendingLoadUsageUpdate = undefined;
-      } finally {
-        session.model.endReplay();
       }
     }
 
@@ -3009,7 +3036,7 @@ async function startAgentSession(
         session.pendingInstructions = undefined;
       }
       sessionId = newSession.sessionId;
-      createdFreshSession = true;
+      session.createdFreshSession = true;
       rememberGrokContextWindow(session, newSession.models);
       session.nativeConfig = {
         configOptions: newSession.configOptions,
@@ -3093,7 +3120,7 @@ async function startAgentSession(
       sendThreadDeltas(bbThreadId, [{ kind: "session.reset" }]);
     }
     publishSessionSnapshot(session);
-    if (createdFreshSession) {
+    if (session.createdFreshSession) {
       emitGrokContextWindow(session, 0);
     }
     session.deferStartEmit = undefined;
@@ -3122,7 +3149,7 @@ async function startAgentSession(
     session.deferStartEmit = undefined;
     await connection.kill();
     removeSession(session);
-    await removeFailedFork?.();
+    await removeFailedJournal?.();
     throw withAcpSignInGuidance(error, {
       command: params.agent.command,
       args: params.agent.args,
@@ -4042,7 +4069,7 @@ async function rebuildAgentSession(
     threadId: session.bbThreadId,
     providerThreadId: replacement.providerThreadId,
     reason,
-    contextLost: replacement.providerThreadId !== previousProviderThreadId,
+    contextLost: replacement.createdFreshSession,
   });
   return replacement;
 }
@@ -4067,7 +4094,7 @@ async function restoreUnrestoredThread(
     providerThreadId: replacement.providerThreadId,
     reason:
       "The ACP agent exited while its session was being restored; the session was restored before continuing.",
-    contextLost: replacement.providerThreadId !== unrestored.providerThreadId,
+    contextLost: replacement.createdFreshSession,
   });
   return replacement;
 }

@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
+import type { Stats } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -78,23 +79,33 @@ function parseLine(line: string): unknown {
   }
 }
 
-function readBranch(body: string, id: string): Entry[] {
-  const lines = body.trimEnd().split("\n");
+async function readJournal(env: NodeJS.ProcessEnv, sessionId: string) {
+  const { file, id } = await findJournal(env, sessionId);
+  const before = await fs.stat(file);
+  const lines = (await fs.readFile(file, "utf8")).trimEnd().split("\n");
   const first = parseLine(lines[0]!);
   const hasTitle = z
     .object({ type: z.literal("title") })
     .safeParse(first).success;
-  const header = z.object({
-    type: z.literal("session"),
-    id: z.literal(id),
-    version: z.literal(3),
-  });
-  if (!header.safeParse(hasTitle ? parseLine(lines[1]!) : first).success) {
+  const headerIndex = hasTitle ? 1 : 0;
+  const header = z
+    .looseObject({
+      type: z.literal("session"),
+      id: z.literal(id),
+      version: z.literal(3),
+      cwd: z.string().optional(),
+    })
+    .safeParse(hasTitle ? parseLine(lines[1]!) : first);
+  if (!header.success) {
     throw new Error("Unknown OMP journal version or session identity");
   }
+  return { file, before, lines, headerIndex, header: header.data };
+}
+
+function readBranch(lines: string[], firstEntry: number): Entry[] {
   const entries = new Map<string, Entry>();
   let leaf: string | null = null;
-  for (let i = hasTitle ? 2 : 1; i < lines.length; i++) {
+  for (let i = firstEntry; i < lines.length; i++) {
     const parsed = entrySchema.safeParse(parseLine(lines[i]!));
     if (!parsed.success)
       throw new Error("Unsupported entry in OMP session journal");
@@ -256,36 +267,85 @@ export async function forkOmpJournal(args: {
   checkpoint: string;
 }) {
   const point = ompMessageCheckpointSchema.parse(parseLine(args.checkpoint));
-  const source = await findJournal(args.env, args.sessionId);
-  const before = await fs.stat(source.file);
+  const source = await readJournal(args.env, args.sessionId);
   const entries = cutBranch(
-    readBranch(await fs.readFile(source.file, "utf8"), source.id),
+    readBranch(source.lines, source.headerIndex + 1),
     point,
   );
   if (!entries.some((entry) => entry.type === "message"))
     throw new Error("OMP cannot resume an empty checkpoint");
+  const lines = [""];
+  for (const entry of entries) {
+    delete entry.activeLeafId;
+    lines.push(JSON.stringify(entry));
+  }
+  return publishJournal({
+    ...source,
+    lines,
+    headerIndex: 0,
+    header: {
+      type: "session",
+      version: 3,
+      cwd: args.cwd,
+      ...(point.action === "through"
+        ? { parentSession: source.file, forkTrigger: "fork" }
+        : {}),
+    },
+  });
+}
+
+export async function copyOmpJournalForMove(args: {
+  env: NodeJS.ProcessEnv;
+  cwd: string;
+  sessionId: string;
+}) {
+  const source = await readJournal(args.env, args.sessionId);
+  const {
+    cwd,
+    additionalDirectories: _roots,
+    previousSessionFiles: _paths,
+    continuationOf: _continuation,
+    ...header
+  } = source.header;
+  if (
+    !cwd ||
+    !path.isAbsolute(cwd) ||
+    !path.isAbsolute(args.cwd) ||
+    path.resolve(cwd) === path.resolve(args.cwd)
+  )
+    return;
+  const original = await fs.stat(cwd).catch((error: NodeJS.ErrnoException) => {
+    if (error.code === "ENOENT" || error.code === "ENOTDIR") return null;
+    throw error;
+  });
+  const target = await fs.stat(args.cwd);
+  if (
+    !target.isDirectory() ||
+    (original?.dev === target.dev && original.ino === target.ino)
+  )
+    return;
+  const branch = readBranch(source.lines, source.headerIndex + 1);
+  if (!branch.some((entry) => entry.type === "message"))
+    throw new Error("OMP cannot restore an empty conversation after a move");
+  return publishJournal({ ...source, header: { ...header, cwd: args.cwd } });
+}
+
+async function publishJournal(source: {
+  file: string;
+  before: Stats;
+  lines: string[];
+  headerIndex: number;
+  header: Record<string, unknown>;
+}) {
+  const { before, lines, headerIndex } = source;
   const id = randomUUID();
   const timestamp = new Date().toISOString();
+  lines[headerIndex] = JSON.stringify({ ...source.header, id, timestamp });
   const base = path.join(
     path.dirname(source.file),
     `${timestamp.replace(/[:.]/gu, "-")}_${id}`,
   );
   const file = `${base}.jsonl`;
-  const header = {
-    type: "session",
-    version: 3,
-    id,
-    timestamp,
-    cwd: args.cwd,
-    ...(point.action === "through"
-      ? { parentSession: source.file, forkTrigger: "fork" }
-      : {}),
-  };
-  const lines = [JSON.stringify(header)];
-  for (const entry of entries) {
-    delete entry.activeLeafId;
-    lines.push(JSON.stringify(entry));
-  }
   const scratch = `${base}.tmp`;
   const artifacts = source.file.slice(0, -".jsonl".length);
   const handle = await fs.open(scratch, "wx", 0o600);

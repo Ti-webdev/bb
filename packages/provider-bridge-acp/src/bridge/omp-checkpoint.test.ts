@@ -3,7 +3,7 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import * as os from "node:os";
 import { expect, it, onTestFinished } from "vitest";
-import { forkOmpJournal } from "./omp-checkpoint.js";
+import { copyOmpJournalForMove, forkOmpJournal } from "./omp-checkpoint.js";
 
 async function journal() {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "bb-omp-"));
@@ -15,7 +15,13 @@ async function journal() {
   const source = path.join(dir, `example_${sessionId}.jsonl`);
   const original = [
     { type: "title", title: "Example" },
-    { type: "session", version: 3, id: sessionId },
+    {
+      type: "session",
+      version: 3,
+      id: sessionId,
+      cwd: root,
+      additionalDirectories: [dir],
+    },
     {
       type: "message",
       id: "one",
@@ -143,8 +149,48 @@ async function journal() {
     expect(await fs.readFile(source, "utf8")).toBe(original);
     return lines.slice(1).map((entry) => entry.message);
   }
-  return { cut, dir };
+  return { cut, dir, env, source, sessionId, original };
 }
+
+it("moves the entire OMP conversation including the active leaf, history and local artifacts without changing the source", async () => {
+  const { dir, env, source, sessionId, original } = await journal();
+  const cwd = path.join(dir, "checkout");
+  await fs.mkdir(cwd);
+  const artifacts = source.slice(0, -".jsonl".length);
+  await fs.mkdir(artifacts);
+  await fs.writeFile(path.join(artifacts, "note"), "saved context");
+  const handle = randomUUID();
+  await fs.writeFile(
+    path.join(env.PI_CODING_AGENT_DIR, "acp-session-handles.json"),
+    JSON.stringify({ [handle]: sessionId }),
+  );
+  const copy = await copyOmpJournalForMove({ env, cwd, sessionId: handle });
+  const file = (await fs.readdir(dir)).find((name) =>
+    name.endsWith(`_${copy?.id}.jsonl`),
+  )!;
+  const lines = (await fs.readFile(path.join(dir, file), "utf8"))
+    .trimEnd()
+    .split("\n");
+  expect(lines[0]).toBe(original.split("\n")[0]);
+  const header = JSON.parse(lines[1]!);
+  expect(header).toMatchObject({ cwd, id: copy?.id, version: 3 });
+  expect(header.additionalDirectories).toBeUndefined();
+  expect(lines.slice(2)).toEqual(original.split("\n").slice(2));
+  expect(
+    await fs.readFile(
+      path.join(dir, file.slice(0, -".jsonl".length), "note"),
+      "utf8",
+    ),
+  ).toBe("saved context");
+  expect(await fs.readFile(source, "utf8")).toBe(original);
+});
+
+it("does not mistake another name for the same directory for a move", async () => {
+  const { dir, env, sessionId } = await journal();
+  const cwd = path.join(dir, "alias");
+  await fs.symlink(env.PI_CODING_AGENT_DIR, cwd, "junction");
+  expect(await copyOmpJournalForMove({ env, cwd, sessionId })).toBeUndefined();
+});
 
 it("cuts at an assistant bubble before tool execution, but retains complete earlier tool groups", async () => {
   const { cut } = await journal();

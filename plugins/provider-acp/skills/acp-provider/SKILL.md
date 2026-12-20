@@ -36,6 +36,10 @@ when the agent machine has the original v3 session journal. Editing a user
 message reruns it; editing an answer keeps its role without starting a turn.
 Both edits remove later messages in bb, not files or the old omp journal.
 If the saved message cannot be identified uniquely, bb refuses the operation.
+When a thread moves to another working directory and omp refuses to resume
+there, bb restores a copy of its saved conversation in the new directory.
+The original journal stays intact. If restoration fails, bb reports the error
+instead of continuing with an empty conversation.
 Use `bb guide threads` for grouped messages and CLI flags.
 
 ACP agents report their own models and may reject unlisted model IDs.

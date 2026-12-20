@@ -1306,6 +1306,23 @@ async function handleMessage(message) {
   if (requestLog) {
     appendFileSync(requestLog, `${JSON.stringify(message)}\n`);
   }
+  if (
+    (message.method === "session/resume" ||
+      message.method === "session/load") &&
+    process.env.FAKE_ACP_CANCEL_LOAD_ID &&
+    message.params.sessionId === process.env.FAKE_ACP_CANCEL_LOAD_ID
+  ) {
+    send({
+      jsonrpc: "2.0",
+      id: message.id,
+      error: {
+        code: -32603,
+        message: "Internal error",
+        data: `ACP session load was cancelled: ${message.params.sessionId}`,
+      },
+    });
+    return;
+  }
   switch (message.method) {
     case "initialize":
       if (hangInitialize) {

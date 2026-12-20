@@ -7351,6 +7351,101 @@ describe("acp bridge: busy agents, restored sessions and stop reasons", () => {
     expect(notifications("session/replaced")).toEqual([]);
   });
 
+  it.each(["moved", "unchanged", "failed copy", "other error"])(
+    "resumes OMP after a directory change without falling back to an empty conversation (%s)",
+    async (scenario) => {
+      const id = randomUUID();
+      const dir = join(workspaceDir, "sessions", "original");
+      const requestLog = join(workspaceDir, "requests.jsonl");
+      const cwd = join(workspaceDir, "checkout");
+      mkdirSync(cwd);
+      mkdirSync(dir, { recursive: true });
+      const source = join(dir, `old_${id}.jsonl`);
+      const history = [
+        {
+          type: "session",
+          version: 3,
+          id,
+          cwd: scenario === "unchanged" ? cwd : workspaceDir,
+        },
+        {
+          type: "message",
+          id: "one",
+          parentId: null,
+          message: { role: "user", content: "remember this" },
+        },
+        {
+          type: "message",
+          id: "two",
+          parentId: "one",
+          message: { role: "assistant", content: "remembered" },
+        },
+      ]
+        .map((row) => JSON.stringify(row))
+        .join("\n");
+      writeFileSync(source, history);
+      const useLoad = scenario === "failed copy" || scenario === "other error";
+      const response = await waitForResponse(
+        sendRequest("thread/resume", {
+          threadId: "thread-omp-move",
+          cwd,
+          providerThreadId: id,
+          providerThreadPrompted: true,
+          instructionMode: "append",
+          options: executionOptions({
+            providerOptions: launchProviderOptions({
+              dialectId: "omp",
+              envVars: {
+                PI_CODING_AGENT_DIR: workspaceDir,
+                OMP_PROFILE: "default",
+                FAKE_ACP_REQUEST_LOG: requestLog,
+                ...(scenario === "other error"
+                  ? {}
+                  : { FAKE_ACP_CANCEL_LOAD_ID: id }),
+                ...(useLoad
+                  ? { FAKE_ACP_FAIL_LOAD: "1" }
+                  : { FAKE_ACP_RESUME_SESSION: "1" }),
+              },
+            }),
+          }),
+        }),
+      );
+      const calls = loggedAcpRequests(requestLog).filter((r) =>
+        r.method?.startsWith("session/"),
+      );
+      expect(readFileSync(source, "utf8")).toBe(history);
+      if (scenario !== "moved") {
+        expect(response.error?.message).toContain(
+          useLoad ? "session/load failed" : "ACP session load was cancelled",
+        );
+        expect(calls.map((r) => r.method)).toEqual(
+          scenario === "failed copy"
+            ? ["session/load", "session/load"]
+            : [useLoad ? "session/load" : "session/resume"],
+        );
+        expect(readdirSync(dir)).toEqual([`old_${id}.jsonl`]);
+        expect(notifications("thread/identity")).toEqual([]);
+        return;
+      }
+      const restored = providerThreadIdOf(response);
+      expect(restored).not.toBe(id);
+      expect(calls).toMatchObject([
+        { method: "session/resume", params: { sessionId: id, cwd } },
+        { method: "session/resume", params: { sessionId: restored, cwd } },
+      ]);
+      expect(notifications("thread/identity").map((n) => n.params)).toEqual([
+        expect.objectContaining({ providerThreadId: restored }),
+      ]);
+      await expect(
+        completeTurnWith(restored, "next", executionOptions({})),
+      ).resolves.toBe("echo:next");
+      expect(
+        loggedAcpRequests(requestLog).find((r) => r.method === "session/prompt")
+          ?.params?.sessionId,
+      ).toBe(restored);
+    },
+  );
+
   it("restores a session with session/resume when the agent offers it, without replaying history", async () => {
     const requestLog = join(workspaceDir, "requests.log");
     const envVars = {
